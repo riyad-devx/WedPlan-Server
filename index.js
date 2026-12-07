@@ -89,3 +89,8 @@ function requireRole(role) {
     next();
   };
 }
+
+// Home
+app.get('/', (req, res) => {
+  res.send('WedPlan server is running');
+});
