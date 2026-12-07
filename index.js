@@ -25,3 +25,67 @@ const database = client.db('wedplandb');
 const users = database.collection('user');
 const services = database.collection('services');
 const bookings = database.collection('bookings');
+
+// Better Auth session verification
+async function verifyAuth(req, res, next) {
+  try {
+    const cookie = req.headers.cookie;
+
+    if (!cookie) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please login first',
+      });
+    }
+
+    const response = await fetch(
+      `${process.env.BETTER_AUTH_URL}/api/auth/get-session`,
+      {
+        headers: {
+          cookie,
+          'content-type': 'application/json',
+        },
+      }
+    );
+
+    if (!response.ok) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid or expired session',
+      });
+    }
+
+    const sessionData = await response.json();
+
+    if (!sessionData?.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Unauthorized',
+      });
+    }
+
+    req.user = sessionData.user;
+    next();
+  } catch (error) {
+    console.error('Authentication Error:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Authentication verification failed',
+    });
+  }
+}
+
+// Role verification
+function requireRole(role) {
+  return (req, res, next) => {
+    if (req.user?.role !== role) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied',
+      });
+    }
+
+    next();
+  };
+}
