@@ -421,3 +421,8 @@ app.get('/bookings/vendor', verifyAuth, requireRole('vendor'), async (req, res) 
     });
   }
 });
+
+// Start Server
+app.listen(port, () => {
+  console.log(`WedPlan server is running on port ${port}`);
+});
