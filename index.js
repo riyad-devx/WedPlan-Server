@@ -243,3 +243,61 @@ app.get('/services', async (req, res) => {
     });
   }
 });
+
+// Get Single Service
+app.get('/services/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid service ID',
+      });
+    }
+
+    const service = await services.findOne({
+      _id: new ObjectId(id),
+      status: 'approved',
+      isActive: true,
+    });
+
+    if (!service) {
+      return res.status(404).json({
+        success: false,
+        message: 'Service not found or unavailable',
+      });
+    }
+
+    const vendorId = ObjectId.isValid(service.vendorId)
+      ? new ObjectId(service.vendorId)
+      : service.vendorId;
+
+    const vendor = await users.findOne(
+      { _id: vendorId },
+      {
+        projection: {
+          name: 1,
+          email: 1,
+          image: 1,
+          businessName: 1,
+        },
+      }
+    );
+
+    res.status(200).json({
+      success: true,
+      service: {
+        ...service,
+        vendor,
+      },
+    });
+  } catch (error) {
+    console.error('Get Service Error:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get service details',
+    });
+  }
+});
