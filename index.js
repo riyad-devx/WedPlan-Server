@@ -381,3 +381,43 @@ app.post('/bookings', verifyAuth, requireRole('customer'), async (req, res) => {
     });
   }
 });
+
+// Customer's Bookings
+app.get('/bookings/my', verifyAuth, requireRole('customer'), async (req, res) => {
+  try {
+    const result = await bookings.find({
+      customerId: req.user.id,
+    }).toArray();
+
+    res.status(200).json({
+      success: true,
+      totalBookings: result.length,
+      bookings: result,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get bookings',
+    });
+  }
+});
+
+// Vendor's Booking Requests
+app.get('/bookings/vendor', verifyAuth, requireRole('vendor'), async (req, res) => {
+  try {
+    const result = await bookings.find({
+      vendorId: req.user.id,
+    }).toArray();
+
+    res.status(200).json({
+      success: true,
+      totalBookings: result.length,
+      bookings: result,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get booking requests',
+    });
+  }
+});
