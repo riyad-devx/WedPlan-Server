@@ -22,3 +22,6 @@ await client.connect();
 console.log('Successfully connected to MongoDB!');
 
 const database = client.db('wedplandb');
+const users = database.collection('user');
+const services = database.collection('services');
+const bookings = database.collection('bookings');
