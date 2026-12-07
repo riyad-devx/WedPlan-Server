@@ -132,3 +132,62 @@ app.get('/users', async (req, res) => {
     });
   }
 });
+
+// Add Service - Vendor only
+app.post('/services', verifyAuth, requireRole('vendor'), async (req, res) => {
+  try {
+    const {
+      title,
+      category,
+      description,
+      location,
+      price,
+      images,
+    } = req.body;
+
+    if (
+      !title ||
+      !category ||
+      !description ||
+      !location ||
+      price === undefined ||
+      !Array.isArray(images)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide all required fields',
+      });
+    }
+
+    const newService = {
+      title,
+      category,
+      description,
+      location,
+      price: Number(price),
+      images,
+      vendorId: req.user.id,
+      vendorName: req.user.name,
+      vendorEmail: req.user.email,
+      status: 'pending',
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await services.insertOne(newService);
+
+    res.status(201).json({
+      success: true,
+      message: 'Service added successfully',
+      serviceId: result.insertedId,
+    });
+  } catch (error) {
+    console.error('Add Service Error:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to add service',
+    });
+  }
+});
