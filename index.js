@@ -191,3 +191,55 @@ app.post('/services', verifyAuth, requireRole('vendor'), async (req, res) => {
     });
   }
 });
+
+// Get Approved Services
+app.get('/services', async (req, res) => {
+  try {
+    const result = await services.aggregate([
+      {
+        $match: {
+          status: 'approved',
+          isActive: true,
+        },
+      },
+      {
+        $addFields: {
+          vendorObjectId: {
+            $convert: {
+              input: '$vendorId',
+              to: 'objectId',
+              onError: null,
+              onNull: null,
+            },
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: 'user',
+          localField: 'vendorObjectId',
+          foreignField: '_id',
+          as: 'vendor',
+        },
+      },
+      {
+        $project: {
+          vendorObjectId: 0,
+        },
+      },
+    ]).toArray();
+
+    res.status(200).json({
+      success: true,
+      totalServices: result.length,
+      services: result,
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get services',
+    });
+  }
+});
