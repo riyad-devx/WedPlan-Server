@@ -301,3 +301,83 @@ app.get('/services/:id', async (req, res) => {
     });
   }
 });
+
+// Create Booking - Customer only
+app.post('/bookings', verifyAuth, requireRole('customer'), async (req, res) => {
+  try {
+    const { serviceId, eventDate, eventLocation, message } = req.body;
+
+    if (
+      !serviceId ||
+      !ObjectId.isValid(serviceId) ||
+      !eventDate ||
+      !eventLocation
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid booking information',
+      });
+    }
+
+    const service = await services.findOne({
+      _id: new ObjectId(serviceId),
+      status: 'approved',
+      isActive: true,
+    });
+
+    if (!service) {
+      return res.status(404).json({
+        success: false,
+        message: 'Service is unavailable',
+      });
+    }
+
+    if (String(service.vendorId) === String(req.user.id)) {
+      return res.status(403).json({
+        success: false,
+        message: 'You cannot book your own service',
+      });
+    }
+
+    const existingBooking = await bookings.findOne({
+      customerId: req.user.id,
+      serviceId: serviceId,
+      eventDate,
+      status: 'pending',
+    });
+
+    if (existingBooking) {
+      return res.status(409).json({
+        success: false,
+        message: 'You already requested this service for this date',
+      });
+    }
+
+    const newBooking = {
+      serviceId,
+      vendorId: String(service.vendorId),
+      customerId: req.user.id,
+      eventDate,
+      eventLocation,
+      message: message || '',
+      status: 'pending',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await bookings.insertOne(newBooking);
+
+    res.status(201).json({
+      success: true,
+      message: 'Booking request submitted successfully',
+      bookingId: result.insertedId,
+    });
+  } catch (error) {
+    console.error('Booking Error:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to submit booking',
+    });
+  }
+});
