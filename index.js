@@ -94,3 +94,41 @@ function requireRole(role) {
 app.get('/', (req, res) => {
   res.send('WedPlan server is running');
 });
+
+// Add User
+app.post('/users', async (req, res) => {
+  try {
+    const result = await users.insertOne(req.body);
+
+    res.status(201).json({
+      success: true,
+      message: 'User added successfully',
+      insertedId: result.insertedId,
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to add user',
+    });
+  }
+});
+
+// Get Users
+app.get('/users', async (req, res) => {
+  try {
+    const result = await users.find({}).toArray();
+
+    res.status(200).json({
+      success: true,
+      totalUsers: result.length,
+      users: result,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get users',
+    });
+  }
+});
