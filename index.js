@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
+import { toAdminUser } from './admin-user.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -204,8 +205,7 @@ app.get(
         role: 1,
         isBlocked: 1,
         businessName: 1,
-        subscriptionPlan: 1,
-        subscriptionExpiresAt: 1,
+        plan: 1,
         createdAt: 1,
       };
 
@@ -225,7 +225,7 @@ app.get(
         totalUsers,
         currentPage: page,
         totalPages: Math.ceil(totalUsers / limit),
-        users: result,
+        users: result.map(toAdminUser),
       });
     } catch (error) {
       console.error('Get Admin Users Error:', error);
@@ -264,8 +264,7 @@ app.get(
             role: 1,
             isBlocked: 1,
             businessName: 1,
-            subscriptionPlan: 1,
-            subscriptionExpiresAt: 1,
+            plan: 1,
             createdAt: 1,
           },
         }
@@ -280,7 +279,7 @@ app.get(
 
       res.status(200).json({
         success: true,
-        user,
+        user: toAdminUser(user),
       });
     } catch (error) {
       console.error('Get User Details Error:', error);
