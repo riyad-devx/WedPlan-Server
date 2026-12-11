@@ -2,7 +2,65 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
-import { toAdminUser } from './admin-user.js';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+// Admin user data
+function normalizePlan(plan) {
+  if (plan === 'premium') return 'premium';
+  if (plan === 'free') return 'free';
+  return null;
+}
+
+/**
+ * Parses an event date into midnight UTC of that calendar day. The Next.js
+ * client stores eventDate the same way, so duplicate detection compares
+ * equal values no matter which API created the booking.
+ */
+function normalizeEventDate(value) {
+  if (typeof value !== 'string') return null;
+
+  const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
+
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return date;
+}
+
+const DUPLICATE_BOOKING_MESSAGE =
+  'You already have a booking for this service on this date';
+
+function toAdminUser(user) {
+  let createdAt = user.createdAt ?? null;
+
+  if (createdAt instanceof Date) {
+    createdAt = createdAt.toISOString();
+  }
+
+  return {
+    id: user._id.toString(),
+    name: user.name ?? null,
+    email: user.email ?? null,
+    image: user.image ?? null,
+    role: user.role ?? null,
+    isBlocked: user.isBlocked === true,
+    businessName: user.businessName ?? null,
+    plan: normalizePlan(user.plan),
+    createdAt,
+  };
+}
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -17,6 +75,60 @@ app.use(
   })
 );
 
+app.disable('x-powered-by');
+
+// Security Headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader(
+    'Permissions-Policy',
+    'camera=(), microphone=(), geolocation=()'
+  );
+  next();
+});
+
+// Rate Limit
+const rateBuckets = new Map();
+
+function rateLimit({ windowMs, max }) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = `${req.ip}:${req.baseUrl}`;
+    const bucket = rateBuckets.get(key);
+
+    if (!bucket || bucket.resetAt <= now) {
+      rateBuckets.set(key, {
+        count: 1,
+        resetAt: now + windowMs,
+      });
+      return next();
+    }
+
+    if (bucket.count >= max) {
+      const retryAfter = Math.max(
+        1,
+        Math.ceil((bucket.resetAt - now) / 1000)
+      );
+
+      res.setHeader('Retry-After', String(retryAfter));
+
+      return res.status(429).json({
+        success: false,
+        message: 'Too many requests. Please try again shortly',
+      });
+    }
+
+    bucket.count += 1;
+    next();
+  };
+}
+
+app.use('/services', rateLimit({ windowMs: 60_000, max: 120 }));
+app.use('/admin', rateLimit({ windowMs: 60_000, max: 120 }));
+app.use('/bookings', rateLimit({ windowMs: 60_000, max: 60 }));
+
 // MongoDB Connection
 const client = new MongoClient(process.env.MONGODB_URI);
 
@@ -29,9 +141,65 @@ const database = client.db('wedplandb');
 const users = database.collection('user');
 const services = database.collection('services');
 const bookings = database.collection('bookings');
+const sessions = database.collection('session');
 
-// Find user by Better Auth ID
-// Supports both MongoDB ObjectId and string IDs.
+// Better Auth JWT Setup
+const authBaseUrl = (process.env.BETTER_AUTH_URL ?? '')
+  .trim()
+  .replace(/\/+$/, '');
+
+if (!authBaseUrl) {
+  throw new Error(
+    'BETTER_AUTH_URL must be set so the API server can verify Better Auth JWTs'
+  );
+}
+
+const jwtIssuer = (process.env.JWT_ISSUER ?? authBaseUrl)
+  .trim()
+  .replace(/\/+$/, '');
+
+const jwtAudience = (process.env.JWT_AUDIENCE ?? authBaseUrl)
+  .trim()
+  .replace(/\/+$/, '');
+
+const jwksUrl = new URL(
+  process.env.BETTER_AUTH_JWKS_URL?.trim() ||
+    `${authBaseUrl}/api/auth/jwks`
+);
+
+const jwks = createRemoteJWKSet(jwksUrl, {
+  timeoutDuration: 5_000,
+  cooldownDuration: 30_000,
+  cacheMaxAge: 600_000,
+});
+
+const VALID_ROLES = new Set(['admin', 'vendor', 'customer']);
+
+// Public Service Fields
+// Only what the public service cards and details view need. Internal fields
+// (vendorEmail, status, plan, isActive) must never reach anonymous visitors.
+const PUBLIC_SERVICE_FIELDS = {
+  _id: 1,
+  title: 1,
+  category: 1,
+  description: 1,
+  price: 1,
+  location: 1,
+  images: 1,
+  coverImage: 1,
+  vendorId: 1,
+  vendorName: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+const PUBLIC_VENDOR_FIELDS = {
+  name: 1,
+  image: 1,
+  businessName: 1,
+};
+
+// Find User by ID
 function getUserIdFilter(userId) {
   if (ObjectId.isValid(userId)) {
     return {
@@ -45,47 +213,74 @@ function getUserIdFilter(userId) {
   return { _id: userId };
 }
 
-// Authentication Verification
+// Verify JWT Token
 async function verifyAuth(req, res, next) {
+  const authorization = req.headers.authorization;
+
+  if (!authorization || !/^Bearer\s+/i.test(authorization)) {
+    return res.status(401).json({
+      success: false,
+      message: 'Please login first',
+    });
+  }
+
+  const token = authorization.replace(/^Bearer\s+/i, '').trim();
+
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      message: 'Please login first',
+    });
+  }
+
+  let payload;
+
   try {
-    const cookie = req.headers.cookie;
+    const result = await jwtVerify(token, jwks, {
+      algorithms: ['EdDSA'],
+      issuer: jwtIssuer,
+      audience: jwtAudience,
+      clockTolerance: 5,
+    });
 
-    if (!cookie) {
-      return res.status(401).json({
-        success: false,
-        message: 'Please login first',
-      });
-    }
-
-    const response = await fetch(
-      `${process.env.BETTER_AUTH_URL}/api/auth/get-session`,
-      {
-        headers: {
-          cookie,
-          'content-type': 'application/json',
-        },
-      }
+    payload = result.payload;
+  } catch (error) {
+    console.warn(
+      'JWT verification failed:',
+      error?.code ?? error?.message
     );
 
-    if (!response.ok) {
-      return res.status(401).json({
+    const jwksUnavailable =
+      error?.code === 'ERR_JWKS_TIMEOUT' ||
+      error?.code === 'ERR_JWKS_INVALID_200_RESPONSE';
+
+    if (jwksUnavailable) {
+      return res.status(503).json({
         success: false,
-        message: 'Invalid or expired session',
+        message: 'Authentication service unavailable',
       });
     }
 
-    const sessionData = await response.json();
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid or expired token',
+    });
+  }
 
-    if (!sessionData?.user?.id) {
-      return res.status(401).json({
-        success: false,
-        message: 'Unauthorized',
-      });
-    }
+  if (
+    typeof payload.sub !== 'string' ||
+    !payload.sub ||
+    typeof payload.exp !== 'number'
+  ) {
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid token payload',
+    });
+  }
 
-    // Get latest user data from MongoDB
+  try {
     const dbUser = await users.findOne(
-      getUserIdFilter(sessionData.user.id)
+      getUserIdFilter(payload.sub)
     );
 
     if (!dbUser) {
@@ -95,7 +290,6 @@ async function verifyAuth(req, res, next) {
       });
     }
 
-    // Blocked user protection
     if (dbUser.isBlocked === true) {
       return res.status(403).json({
         success: false,
@@ -103,11 +297,20 @@ async function verifyAuth(req, res, next) {
       });
     }
 
-    // Use database role instead of session role
+    if (!VALID_ROLES.has(dbUser.role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied',
+      });
+    }
+
     req.user = {
-      ...sessionData.user,
+      id: String(dbUser._id),
+      name: dbUser.name ?? null,
+      email: dbUser.email ?? null,
+      image: dbUser.image ?? null,
       role: dbUser.role,
-      isBlocked: dbUser.isBlocked === true,
+      isBlocked: false,
     };
 
     next();
@@ -121,7 +324,7 @@ async function verifyAuth(req, res, next) {
   }
 }
 
-// Role Verification
+// Check User Role
 function requireRole(role) {
   return (req, res, next) => {
     if (req.user?.role !== role) {
@@ -135,7 +338,6 @@ function requireRole(role) {
   };
 }
 
-// Admin Middleware
 const requireAdmin = requireRole('admin');
 
 // Home
@@ -143,12 +345,9 @@ app.get('/', (req, res) => {
   res.send('WedPlan server is running');
 });
 
-// =====================================
 // ADMIN: MANAGE USERS
-// =====================================
 
 // Get All Users
-// Search by name/email and filter by role
 app.get(
   '/admin/users',
   verifyAuth,
@@ -184,7 +383,6 @@ app.get(
         ];
       }
 
-      // Pagination
       const page = Math.max(
         Number.parseInt(req.query.page, 10) || 1,
         1
@@ -197,7 +395,6 @@ app.get(
 
       const skip = (page - 1) * limit;
 
-      // Return only safe user fields
       const projection = {
         name: 1,
         email: 1,
@@ -238,7 +435,7 @@ app.get(
   }
 );
 
-// Get Single User Details
+// Get Single User
 app.get(
   '/admin/users/:id',
   verifyAuth,
@@ -247,7 +444,7 @@ app.get(
     try {
       const { id } = req.params;
 
-      if (!id || id.length > 128) {
+      if (!ObjectId.isValid(id)) {
         return res.status(400).json({
           success: false,
           message: 'Invalid user ID',
@@ -301,18 +498,36 @@ app.patch(
     try {
       const { id } = req.params;
 
-      if (!id || id.length > 128) {
+      if (!ObjectId.isValid(id)) {
         return res.status(400).json({
           success: false,
           message: 'Invalid user ID',
         });
       }
 
-      // Admin cannot block their own account
       if (String(id) === String(req.user.id)) {
         return res.status(400).json({
           success: false,
           message: 'You cannot block your own account',
+        });
+      }
+
+      const targetUser = await users.findOne(
+        getUserIdFilter(id),
+        { projection: { role: 1 } }
+      );
+
+      if (!targetUser) {
+        return res.status(404).json({
+          success: false,
+          message: 'User not found',
+        });
+      }
+
+      if (targetUser.role === 'admin') {
+        return res.status(400).json({
+          success: false,
+          message: 'Admin accounts cannot be blocked',
         });
       }
 
@@ -333,6 +548,13 @@ app.patch(
           message: 'User not found',
         });
       }
+
+      await sessions.deleteMany({
+        $or: [
+          { userId: targetUser._id },
+          { userId: String(targetUser._id) },
+        ],
+      });
 
       res.status(200).json({
         success: true,
@@ -358,7 +580,7 @@ app.patch(
     try {
       const { id } = req.params;
 
-      if (!id || id.length > 128) {
+      if (!ObjectId.isValid(id)) {
         return res.status(400).json({
           success: false,
           message: 'Invalid user ID',
@@ -400,11 +622,9 @@ app.patch(
   }
 );
 
-// =====================================
 // ADMIN: MANAGE SERVICES
-// =====================================
 
-// Get All Services - Search and Filter
+// Get All Services
 app.get(
   '/admin/services',
   verifyAuth,
@@ -503,7 +723,7 @@ app.get(
   }
 );
 
-// Get Single Service Details
+// Get Single Service
 app.get(
   '/admin/services/:id',
   verifyAuth,
@@ -617,7 +837,7 @@ app.patch(
   }
 );
 
-// Change Published Service Active Status
+// Change Service Active Status
 app.patch(
   '/admin/services/:id/status',
   verifyAuth,
@@ -676,7 +896,7 @@ app.patch(
   }
 );
 
-// Delete Inappropriate Service
+// Delete Service
 app.delete(
   '/admin/services/:id',
   verifyAuth,
@@ -718,82 +938,9 @@ app.delete(
   }
 );
 
-// =====================================
 // SERVICES
-// =====================================
 
-// Add Service - Vendor Only
-app.post(
-  '/services',
-  verifyAuth,
-  requireRole('vendor'),
-  async (req, res) => {
-    try {
-      const {
-        title,
-        category,
-        description,
-        location,
-        price,
-        images,
-      } = req.body;
-
-      if (
-        !title ||
-        !category ||
-        !description ||
-        !location ||
-        price === undefined ||
-        !Array.isArray(images)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: 'Please provide all required fields',
-        });
-      }
-
-      if (!Number.isFinite(Number(price)) || Number(price) < 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'Please provide a valid price',
-        });
-      }
-
-      const newService = {
-        title,
-        category,
-        description,
-        location,
-        price: Number(price),
-        images,
-        vendorId: req.user.id,
-        vendorName: req.user.name,
-        vendorEmail: req.user.email,
-        status: 'pending',
-        isActive: true,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      const result = await services.insertOne(newService);
-
-      res.status(201).json({
-        success: true,
-        message: 'Service added successfully',
-        serviceId: result.insertedId,
-      });
-    } catch (error) {
-      console.error('Add Service Error:', error);
-
-      res.status(500).json({
-        success: false,
-        message: 'Failed to add service',
-      });
-    }
-  }
-);
-
-// Get Approved Services
+// Get All Approved Services
 app.get('/services', async (req, res) => {
   try {
     const result = await services.aggregate([
@@ -825,7 +972,18 @@ app.get('/services', async (req, res) => {
       },
       {
         $project: {
-          vendorObjectId: 0,
+          ...PUBLIC_SERVICE_FIELDS,
+          vendor: {
+            $map: {
+              input: '$vendor',
+              as: 'vendorUser',
+              in: {
+                name: '$$vendorUser.name',
+                image: '$$vendorUser.image',
+                businessName: '$$vendorUser.businessName',
+              },
+            },
+          },
         },
       },
     ]).toArray();
@@ -857,11 +1015,14 @@ app.get('/services/:id', async (req, res) => {
       });
     }
 
-    const service = await services.findOne({
-      _id: new ObjectId(id),
-      status: 'approved',
-      isActive: true,
-    });
+    const service = await services.findOne(
+      {
+        _id: new ObjectId(id),
+        status: 'approved',
+        isActive: true,
+      },
+      { projection: PUBLIC_SERVICE_FIELDS }
+    );
 
     if (!service) {
       return res.status(404).json({
@@ -870,19 +1031,16 @@ app.get('/services/:id', async (req, res) => {
       });
     }
 
-    const vendorId = ObjectId.isValid(service.vendorId)
-      ? new ObjectId(service.vendorId)
-      : service.vendorId;
+    let vendorId = service.vendorId;
+
+    if (ObjectId.isValid(vendorId)) {
+      vendorId = new ObjectId(vendorId);
+    }
 
     const vendor = await users.findOne(
       { _id: vendorId },
       {
-        projection: {
-          name: 1,
-          email: 1,
-          image: 1,
-          businessName: 1,
-        },
+        projection: PUBLIC_VENDOR_FIELDS,
       }
     );
 
@@ -903,9 +1061,7 @@ app.get('/services/:id', async (req, res) => {
   }
 });
 
-// =====================================
 // BOOKINGS
-// =====================================
 
 // Create Booking - Customer Only
 app.post(
@@ -921,10 +1077,12 @@ app.post(
         message,
       } = req.body;
 
+      const normalizedEventDate = normalizeEventDate(eventDate);
+
       if (
         !serviceId ||
         !ObjectId.isValid(serviceId) ||
-        !eventDate ||
+        !normalizedEventDate ||
         !eventLocation
       ) {
         return res.status(400).json({
@@ -953,17 +1111,19 @@ app.post(
         });
       }
 
+      // A customer may book a service only once per event date. The unique
+      // index on (customerId, serviceId, eventDate) makes concurrent requests
+      // safe: the losing insert fails with code 11000 and is mapped to 409.
       const existingBooking = await bookings.findOne({
         customerId: req.user.id,
         serviceId,
-        eventDate,
-        status: 'pending',
+        eventDate: normalizedEventDate,
       });
 
       if (existingBooking) {
         return res.status(409).json({
           success: false,
-          message: 'You already requested this service for this date',
+          message: DUPLICATE_BOOKING_MESSAGE,
         });
       }
 
@@ -971,7 +1131,7 @@ app.post(
         serviceId,
         vendorId: String(service.vendorId),
         customerId: req.user.id,
-        eventDate,
+        eventDate: normalizedEventDate,
         eventLocation,
         message: message || '',
         status: 'pending',
@@ -987,6 +1147,13 @@ app.post(
         bookingId: result.insertedId,
       });
     } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message: DUPLICATE_BOOKING_MESSAGE,
+        });
+      }
+
       console.error('Booking Error:', error);
 
       res.status(500).json({
@@ -997,7 +1164,7 @@ app.post(
   }
 );
 
-// Customer's Bookings
+// Customer Bookings
 app.get(
   '/bookings/my',
   verifyAuth,
@@ -1024,7 +1191,7 @@ app.get(
   }
 );
 
-// Vendor's Booking Requests
+// Vendor Booking Requests
 app.get(
   '/bookings/vendor',
   verifyAuth,
@@ -1051,10 +1218,7 @@ app.get(
   }
 );
 
-// =====================================
-// START SERVER
-// =====================================
-
+// Start Server
 app.listen(port, () => {
   console.log(`WedPlan server is running on port ${port}`);
 });
