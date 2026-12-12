@@ -1222,3 +1222,5 @@ app.get(
 app.listen(port, () => {
   console.log(`WedPlan server is running on port ${port}`);
 });
+
+export default app;
